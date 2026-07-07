@@ -8,7 +8,9 @@ from datetime import datetime
 from app.config import settings
 from app.database import init_db, get_session
 from app.models import SpotifyToken
-from app.auth import get_spotify_oauth
+from app.auth import get_spotify_oauth, get_spotify_client
+from pydantic import BaseModel
+from typing import List, Optional
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -353,3 +355,93 @@ def callback(code: str = Query(None), error: str = Query(None), db: Session = De
         </div>
     """
     return render_page("Authentication Successful", body)
+
+
+class TrackInfo(BaseModel):
+    name: str
+    artist: str
+    album: str
+    album_artwork: Optional[str] = None
+
+
+@app.get("/api/v1/spotify/top-tracks", response_model=List[TrackInfo])
+def get_top_tracks(db: Session = Depends(get_session)):
+    """
+    Fetches the user's top 20 tracks from Spotify.
+    """
+    # 1. Obtain authenticated Spotify client (automatically handles refreshes)
+    sp = get_spotify_client(db)
+    
+    # 2. Fetch top 20 tracks
+    try:
+        results = sp.current_user_top_tracks(limit=20)
+    except Exception as e:
+        raise HTTPException(
+            status_code=502, 
+            detail=f"Failed to fetch top tracks from Spotify Web API: {str(e)}"
+        )
+    
+    # 3. Format track data
+    tracks = []
+    for item in results.get("items", []):
+        # Extract artist names joined by comma
+        artists = ", ".join([artist["name"] for artist in item.get("artists", [])])
+        
+        # Extract the largest album artwork if available
+        album_images = item.get("album", {}).get("images", [])
+        artwork_url = album_images[0]["url"] if album_images else None
+        
+        tracks.append(
+            TrackInfo(
+                name=item.get("name"),
+                artist=artists,
+                album=item.get("album", {}).get("name"),
+                album_artwork=artwork_url
+            )
+        )
+    
+    return tracks
+
+@app.get("/dashboard", response_class=HTMLResponse)
+def view_dashboard(db: Session = Depends(get_session)):
+    """
+    Renders a stunning, grid-based dashboard showcasing your top tracks.
+    """
+    try:
+        # Reuse your internal logic to get clean tracks data
+        tracks_list = get_top_tracks(db)
+    except Exception as e:
+        return render_page("Error", f"<h1>Could not siphon music</h1><p>{str(e)}</p>")
+
+    # Build the inner HTML grid card layout dynamically
+    grid_items_html = ""
+    for idx, track in enumerate(tracks_list, start=1):
+        artwork = track.album_artwork or "https://via.placeholder.com/150"
+        
+        grid_items_html += f"""
+        <div style="background: rgba(255,255,255,0.02); border: 1px solid rgba(255,255,255,0.05); border-radius: 16px; padding: 16px; text-align: left; display: flex; align-items: center; gap: 16px;">
+            <span style="font-size: 1.2rem; font-weight: 800; color: var(--spotify-green); min-width: 24px;">#{idx}</span>
+            <img src="{artwork}" style="width: 60px; height: 60px; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.3);" />
+            <div style="overflow: hidden; white-space: nowrap; text-overflow: ellipsis;">
+                <div style="font-weight: 600; font-size: 1.05rem; color: #fff; text-overflow: ellipsis; overflow: hidden;">{track.name}</div>
+                <div style="font-size: 0.9rem; color: var(--text-secondary); text-overflow: ellipsis; overflow: hidden;">{track.artist}</div>
+                <div style="font-size: 0.75rem; color: #4a5568; text-overflow: ellipsis; overflow: hidden;">{track.album}</div>
+            </div>
+        </div>
+        """
+
+    # Create the parent wrapper framework structure
+    dashboard_body = f"""
+        <div style="text-align: left; margin-bottom: 30px;">
+            <h1 style="margin-bottom: 5px;">Your Audio Profile</h1>
+            <p style="margin-bottom: 20px;">Siphoned straight from your Spotify accounts database snapshot.</p>
+        </div>
+        
+        <div style="display: flex; flex-direction: column; gap: 12px; max-height: 500px; overflow-y: auto; padding-right: 8px; text-align: left;">
+            {grid_items_html}
+        </div>
+        
+        <a href="/" style="margin-top: 25px;" class="btn">Re-authenticate System</a>
+    """
+    
+    return render_page("Your Music Profile Dashboard", dashboard_body)
